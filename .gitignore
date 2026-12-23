@@ -25,3 +25,7 @@ results/
 
 .env
 wandb/
+
+# Patient-derived data, weights: never commit
+/data/
+/weights/

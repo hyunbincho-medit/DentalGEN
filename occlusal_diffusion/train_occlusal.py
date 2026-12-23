@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 
 import argparse
+import json
 import logging
 import math
 import os
@@ -41,7 +42,7 @@ from transformers import CLIPTextModel, CLIPTokenizer
 from transformers.utils import ContextManagers
 
 import diffusers
-from diffusers import AutoencoderKL, DDPMScheduler, UNet2DConditionModel
+from diffusers import AutoencoderKL, DDIMScheduler, DDPMScheduler, UNet2DConditionModel
 from diffusers.optimization import get_scheduler
 from diffusers.training_utils import EMAModel, compute_snr
 from diffusers.utils import check_min_version, deprecate, is_wandb_available
@@ -76,7 +77,36 @@ def pil_to_tensor(image, unsqueeze=True):
     return image.float()
 
 
-def log_validation(vae, text_encoder, tokenizer, unet, args, accelerator, weight_dtype, epoch):
+def rotate_rgbd(rgb, depth, deg):
+    """Rotate about the optical axis, which equals turning the scene. Background never bleeds into the surface."""
+    rgb, depth = np.asarray(rgb, np.float32), np.asarray(depth, np.float32) / (2 ** 16 - 1)
+    h, w = depth.shape
+    M = cv2.getRotationMatrix2D((w / 2 - 0.5, h / 2 - 0.5), deg, 1.0)
+    fg = (depth < 1).astype(np.float32)
+    keep = cv2.warpAffine(fg, M, (w, h), flags=cv2.INTER_NEAREST) > 0
+    weight = np.maximum(cv2.warpAffine(fg, M, (w, h), flags=cv2.INTER_LINEAR), 1e-3)
+    d = np.where(keep, cv2.warpAffine(depth * fg, M, (w, h), flags=cv2.INTER_LINEAR) / weight, 1.0)
+    c = cv2.warpAffine(rgb * fg[..., None], M, (w, h), flags=cv2.INTER_LINEAR) / weight[..., None] * keep[..., None]
+    return Image.fromarray(c.clip(0, 255).round().astype(np.uint8)), Image.fromarray((d.clip(0, 1) * 65535).round().astype(np.uint16))
+
+
+def zero_snr_betas(scheduler):
+    """Rescale betas to zero terminal SNR (arXiv 2305.08891), so flat black/white backgrounds can be generated."""
+    abar = scheduler.alphas_cumprod.double().sqrt()
+    abar = (abar - abar[-1]) * abar[0] / (abar[0] - abar[-1])
+    abar = abar ** 2
+    alphas = torch.cat([abar[:1], abar[1:] / abar[:-1]])
+    return (1 - alphas).clamp(0, 1).float().numpy()
+
+
+def sampling_scheduler(noise_scheduler):
+    c = noise_scheduler.config
+    return DDIMScheduler(num_train_timesteps=c.num_train_timesteps, beta_start=c.beta_start, beta_end=c.beta_end, beta_schedule=c.beta_schedule,
+                         trained_betas=c.trained_betas, prediction_type=c.prediction_type, clip_sample=False, set_alpha_to_one=True,
+                         timestep_spacing="trailing")
+
+
+def log_validation(vae, text_encoder, tokenizer, unet, args, accelerator, weight_dtype, epoch, noise_scheduler):
     logger.info("Running validation... ")
 
     pipeline = ConLDM3DPipeline.from_pretrained(
@@ -89,8 +119,11 @@ def log_validation(vae, text_encoder, tokenizer, unet, args, accelerator, weight
         revision=args.revision,
         torch_dtype=weight_dtype,
     )
+    if args.zero_snr:
+        pipeline.scheduler = sampling_scheduler(noise_scheduler)
     pipeline = pipeline.to(accelerator.device)
     pipeline.set_progress_bar_config(disable=True)
+    vae.enable_slicing()  # decode one image at a time
 
     if args.enable_xformers_memory_efficient_attention:
         pipeline.enable_xformers_memory_efficient_attention()
@@ -101,115 +134,41 @@ def log_validation(vae, text_encoder, tokenizer, unet, args, accelerator, weight
         generator = torch.Generator(device=accelerator.device).manual_seed(args.seed)
 
 
-    image_logs = []
-    rgb_loss = 0.0
-    depth_loss = 0.0
-    for validation_dir in args.validation_dirs:
-        tooth_id = validation_dir.split("/")[-1]
-        crown_rgb = Image.open(os.path.join(validation_dir, tooth_id + "_crown", "000-rgb.png"))
-        crown_depth = Image.open(os.path.join(validation_dir, tooth_id + "_crown", "000-depth.png"))
-        adjacent_margin_rgb = Image.open(
-            os.path.join(validation_dir, tooth_id + "_adjacent_margin", "000-rgb.png"))
-        adjacent_margin_depth = Image.open(
-            os.path.join(validation_dir, tooth_id + "_adjacent_margin", "000-depth.png"))
-        opposite_rgb = Image.open(
-            os.path.join(validation_dir, tooth_id + "_opposite", "000-rgb.png"))
-        opposite_depth = Image.open(
-            os.path.join(validation_dir, tooth_id + "_opposite", "000-depth.png"))
-
-        crown_rgb_pt = pil_to_tensor(crown_rgb, unsqueeze=False)
-        crown_depth_pt = pil_to_tensor(crown_depth, unsqueeze=False)
-        adjacent_margin_rgb_pt = pil_to_tensor(adjacent_margin_rgb, unsqueeze=False)
-        adjacent_margin_depth_pt = pil_to_tensor(adjacent_margin_depth, unsqueeze=False)
-        adjacent_margin_rgbd_pt = torch.cat((adjacent_margin_rgb_pt, adjacent_margin_depth_pt), dim=0)[None, ...]
-        opposite_rgb_pt = pil_to_tensor(opposite_rgb, unsqueeze=False)
-        opposite_depth_pt = pil_to_tensor(opposite_depth, unsqueeze=False)
-        opposite_rgbd_pt = torch.cat((opposite_rgb_pt, opposite_depth_pt), dim=0)[None, ...]
-
-        validation_prompt = "tooth " + tooth_id
-
-        images = []
-
-        for _ in range(args.num_validation_images):
-            with torch.autocast("cuda"):
-                output = pipeline(
-                    prompt=validation_prompt,
-                    adjacent_image=adjacent_margin_rgbd_pt,
-                    opposite_image=opposite_rgbd_pt
-                )
-            rgb_image, depth_image = output.rgb, output.depth
-            images.append(rgb_image[0])
-            images.append(depth_image[0])
-            pre_rgb_pt = pil_to_tensor(rgb_image[0], unsqueeze=False)
-            pre_depth_pt = pil_to_tensor(depth_image[0], unsqueeze=False)
-            rgb_loss += F.l1_loss(pre_rgb_pt, crown_rgb_pt, reduction="mean").item() / args.num_validation_images
-            depth_loss += F.l1_loss(pre_depth_pt, crown_depth_pt, reduction="mean").item() / args.num_validation_images
-
-        image_logs.append({
-            "adjacent_margin_rgb": adjacent_margin_rgb,
-            "adjacent_margin_depth": adjacent_margin_depth,
-            "opposite_rgb": opposite_rgb,
-            "opposite_depth": opposite_depth,
-            "images": images,
-            "validation_prompt": validation_prompt
-        })
-
-    rgb_loss = rgb_loss / len(args.validation_dirs)
-    depth_loss = depth_loss / len(args.validation_dirs)
-
+    # Same cases and seeds every time, so the curve is comparable between checkpoints.
+    with open(args.validation_jsonl) as f:
+        items = [json.loads(line) for line in f][:args.max_validation_items]
+    sums, panels = {"rgb_l1": 0.0, "depth_l1": 0.0, "surface_mm": 0.0, "iou": 0.0}, []
+    for start in range(0, len(items), args.validation_batch_size):
+        batch = items[start:start + args.validation_batch_size]
+        load = lambda name: torch.stack([torch.cat((pil_to_tensor(Image.open(it[name + "_rgb"]), unsqueeze=False),
+                                                    pil_to_tensor(Image.open(it[name + "_depth"]), unsqueeze=False))) for it in batch])
+        gt, adjacent, opposite = load("crown"), load("adjacent_margin"), load("opposite")
+        generator = torch.Generator(device=accelerator.device).manual_seed(args.seed or 0)
+        with torch.autocast("cuda"):
+            output = pipeline(prompt=[it["text"] for it in batch], adjacent_image=adjacent, opposite_image=opposite,
+                              guidance_scale=args.validation_guidance, generator=generator, output_type="np")
+        pred = torch.from_numpy(np.concatenate([np.asarray(output.rgb), np.asarray(output.depth).reshape(len(batch), *gt.shape[2:], 1)], -1)).permute(0, 3, 1, 2).float()
+        for k in range(len(batch)):
+            mg, mp = gt[k, 3] < 0.8, pred[k, 3] < 0.8  # crowns lie at 0.36-0.64, background at 1
+            both = mg & mp
+            sums["rgb_l1"] += (pred[k, :3] - gt[k, :3]).abs().mean().item()
+            sums["depth_l1"] += (pred[k, 3] - gt[k, 3]).abs().mean().item()
+            # depth unit = 1.8 camera units, 1 camera unit = 28 mm
+            sums["surface_mm"] += ((pred[k, 3] - gt[k, 3]).abs()[both].mean().item() if both.any() else 1.8) * 1.8 * 28.0
+            sums["iou"] += (both.sum() / (mg | mp).sum().clamp(min=1)).item()
+            if len(panels) < 8:
+                g3 = lambda d: ((d - 0.2) / 0.5).clamp(0, 1)[None].repeat(3, 1, 1)
+                panels.append(torch.cat([adjacent[k, :3], opposite[k, :3], gt[k, :3], pred[k, :3], g3(gt[k, 3]), g3(pred[k, 3])], 2)[:, ::2, ::2])
+    metrics = {k: v / len(items) for k, v in sums.items()}
     for tracker in accelerator.trackers:
         if tracker.name == "tensorboard":
-            for log in image_logs:
-                images = log["images"]
-                validation_prompt = log["validation_prompt"]
-                adjacent_margin_rgb = log["adjacent_margin_rgb"]
-                adjacent_margin_depth = log["adjacent_margin_depth"]
-                opposite_rgb = log["opposite_rgb"]
-                opposite_depth = log["opposite_depth"]
-
-                formatted_images = []
-                formatted_images.append(np.asarray(adjacent_margin_rgb))
-                formatted_images.append(np.asarray(adjacent_margin_depth)[..., None])
-                formatted_images.append(np.asarray(opposite_rgb))
-                formatted_images.append(np.asarray(opposite_depth)[..., None])
-
-                for image in images:
-                    formatted_images.append(np.asarray(image))
-
-                formatted_images = np.stack(formatted_images)
-
-                tracker.writer.add_images(validation_prompt, formatted_images, epoch, dataformats="NHWC")
-        elif tracker.name == "wandb":
-            formatted_images = []
-
-            for log in image_logs:
-                images = log["images"]
-                validation_prompt = log["validation_prompt"]
-                adjacent_margin_rgb = log["adjacent_margin_rgb"]
-                adjacent_margin_depth = log["adjacent_margin_depth"]
-                opposite_rgb = log["opposite_rgb"]
-                opposite_depth = log["opposite_depth"]
-
-                formatted_images.append(wandb.Image(adjacent_margin_rgb, caption="Adjacent and margin rgb image"))
-                formatted_images.append(wandb.Image(adjacent_margin_depth, caption="Adjacent and margin depth image"))
-                formatted_images.append(wandb.Image(opposite_rgb, caption="Opposite rgb image"))
-                formatted_images.append(wandb.Image(opposite_depth, caption="Opposite depth image"))
-
-                for image in images:
-                    image = wandb.Image(image, caption=validation_prompt)
-                    formatted_images.append(image)
-
-            tracker.log({"validation": formatted_images})
-            accelerator.log({"val_rgb_loss": rgb_loss}, step=epoch)
-            accelerator.log({"val_depth_loss": depth_loss}, step=epoch)
-            accelerator.log({"val_loss": rgb_loss+depth_loss}, step=epoch)
-        else:
-            logger.warn(f"image logging not implemented for {tracker.name}")
+            tracker.writer.add_images("adjacent|opposite|gt|pred|gt_depth|pred_depth", torch.stack(panels), epoch)
+    transforms.functional.to_pil_image(torch.cat(panels, 1).clamp(0, 1)).save(os.path.join(args.output_dir, f"val_{epoch:06d}.png"))
 
     del pipeline
     torch.cuda.empty_cache()
 
-    return rgb_loss, depth_loss
+    return metrics
 
 
 def parse_args():
@@ -287,6 +246,17 @@ def parse_args():
         nargs="+",
         help=("A set of prompts evaluated every `--validation_epochs` and logged to `--report_to`."),
     )
+    parser.add_argument("--validation_jsonl", type=str, default=None, help="Metadata jsonl of the validation split.")
+    parser.add_argument("--max_validation_items", type=int, default=32)
+    parser.add_argument("--validation_batch_size", type=int, default=4)
+    parser.add_argument("--validation_guidance", type=float, default=1.0)
+    parser.add_argument("--cache_latents", action="store_true", help="Encode all images once; the frozen VAE gives the same latents every epoch.")
+    parser.add_argument("--rotate_aug", type=float, default=0.0, help="Max rotation (deg) about the viewing axis; needs --cache_latents.")
+    parser.add_argument("--aug_copies", type=int, default=8, help="Cached versions per image: one original, the rest rotated.")
+    parser.add_argument("--zero_snr", action="store_true", help="Zero terminal SNR betas with v-prediction.")
+    parser.add_argument("--conv_in_lr_mult", type=float, default=1.0,
+                        help="LR multiplier of conv_in: its condition channels start at zero and learn too slowly otherwise.")
+    parser.add_argument("--caption_dropout", type=float, default=0.1, help="Needed for guidance > 1 at inference.")
     parser.add_argument(
         "--num_validation_images",
         type=int,
@@ -575,6 +545,9 @@ def main():
 
     # Load scheduler, tokenizer and models.
     noise_scheduler = DDPMScheduler.from_pretrained(args.pretrained_model_name_or_path, subfolder="scheduler")
+    if args.zero_snr:
+        noise_scheduler = DDPMScheduler.from_config(
+            noise_scheduler.config, trained_betas=zero_snr_betas(noise_scheduler).tolist(), prediction_type="v_prediction")
     tokenizer = CLIPTokenizer.from_pretrained(
         args.pretrained_model_name_or_path, subfolder="tokenizer", revision=args.revision
     )
@@ -716,8 +689,11 @@ def main():
     else:
         optimizer_cls = torch.optim.AdamW
 
+    conv_in = list(unet.conv_in.parameters())
+    conv_in_ids = {id(p) for p in conv_in}
     optimizer = optimizer_cls(
-        unet.parameters(),
+        [{"params": [p for p in unet.parameters() if id(p) not in conv_in_ids]},
+         {"params": conv_in, "lr": args.learning_rate * args.conv_in_lr_mult}],
         lr=args.learning_rate,
         betas=(args.adam_beta1, args.adam_beta2),
         weight_decay=args.adam_weight_decay,
@@ -739,13 +715,18 @@ def main():
         )
     else:
         data_files = {}
-        if args.train_data_dir is not None:
+        if args.train_data_dir.endswith(".jsonl"):
+            dataset = load_dataset("json", data_files={"train": args.train_data_dir}, cache_dir=args.cache_dir)
+            for c in [c for c in dataset["train"].column_names if c.endswith(("_rgb", "_depth"))]:
+                dataset["train"] = dataset["train"].cast_column(c, datasets.Image())
+        elif args.train_data_dir is not None:
             data_files["train"] = os.path.join(args.train_data_dir, "**")
-        dataset = load_dataset(
-            "imagefolder",
-            data_files=data_files,
-            cache_dir=args.cache_dir,
-        )
+        if data_files:
+            dataset = load_dataset(
+                "imagefolder",
+                data_files=data_files,
+                cache_dir=args.cache_dir,
+            )
         # See more about loading custom images at
         # https://huggingface.co/docs/datasets/v2.4.0/en/image_load#imagefolder
 
@@ -780,7 +761,7 @@ def main():
         captions = []
         for caption in examples[caption_column]:
             if isinstance(caption, str):
-                captions.append(caption)
+                captions.append("" if is_train and random.random() < args.caption_dropout else caption)
             elif isinstance(caption, (list, np.ndarray)):
                 # take a random caption if there are multiple
                 captions.append(random.choice(caption) if is_train else caption[0])
@@ -800,7 +781,14 @@ def main():
         ]
     )
 
+    rotation = {"on": False}  # switched on while caching the rotated copies
+
     def preprocess_train(examples):
+        if rotation["on"]:
+            for i in range(len(examples["opposite_rgb"])):
+                deg = random.uniform(-args.rotate_aug, args.rotate_aug)
+                for c, d in ((crown_rgb_column, crown_depth_column), ("adjacent_margin_rgb", "adjacent_margin_depth"), ("opposite_rgb", "opposite_depth")):
+                    examples[c][i], examples[d][i] = rotate_rgbd(examples[c][i], examples[d][i], deg)
         depths = [pil_to_tensor(depth, unsqueeze=False) for depth in examples[crown_depth_column]]  # uint16 -> float32
         depths = [train_transforms(depth) for depth in depths]  # normalize
         rgbs = [pil_to_tensor(rgb, unsqueeze=False) for rgb in examples[crown_rgb_column]]
@@ -848,6 +836,23 @@ def main():
                 "opposite_rgbds": opposite_rgbds,
                 "input_ids": input_ids}
 
+    if args.cache_latents:   # the loader then only delivers indices and captions
+        cache_loader = torch.utils.data.DataLoader(train_dataset, collate_fn=collate_fn, batch_size=8, num_workers=args.dataloader_num_workers)
+        captions = dataset["train"][caption_column]
+
+        class CaptionDataset(torch.utils.data.Dataset):
+            def __len__(self):
+                return len(captions)
+
+            def __getitem__(self, i):
+                return i, tokenize_captions({caption_column: [captions[i]]})[0]
+
+        train_dataset = CaptionDataset()
+
+        def collate_fn(examples):
+            copies = args.aug_copies if args.rotate_aug > 0 else 1
+            return {"index": torch.tensor([e[0] for e in examples]), "copy": torch.randint(0, copies, (len(examples),)), "input_ids": torch.stack([e[1] for e in examples])}
+
     # DataLoaders creation:
     train_dataloader = torch.utils.data.DataLoader(
         train_dataset,
@@ -893,6 +898,30 @@ def main():
     text_encoder.to(accelerator.device, dtype=weight_dtype)
     vae.to(accelerator.device, dtype=weight_dtype)
 
+    names = ("gt_rgbds", "adjacent_margin_rgbds", "opposite_rgbds")
+    if args.cache_latents:
+        cache = {n: [] for n in names}
+        with torch.no_grad():
+            for copy in range(args.aug_copies if args.rotate_aug > 0 else 1):
+                rotation["on"] = copy > 0
+                part = {n: [] for n in names}
+                for b in tqdm(cache_loader, desc=f"Caching latents {copy}", mininterval=20):
+                    for n in names:
+                        dist = vae.encode(b[n].to(accelerator.device, weight_dtype)).latent_dist
+                        part[n].append(torch.stack([dist.mean, dist.std], 1).cpu())
+                for n in names:
+                    cache[n].append(torch.cat(part[n]))
+        cache = {n: torch.stack(v) for n, v in cache.items()}  # copy, sample, mean/std, C, H, W
+        vae.to("cpu"); torch.cuda.empty_cache()
+
+    def latents(batch, name):
+        if args.cache_latents:
+            m = cache[name][batch["copy"].cpu(), batch["index"].cpu()].to(accelerator.device, non_blocking=True)
+            z = m[:, 0] + m[:, 1] * torch.randn_like(m[:, 0])
+        else:
+            z = vae.encode(batch[name].to(weight_dtype)).latent_dist.sample()
+        return z * vae.config.scaling_factor
+
     # We need to recalculate our total training steps as the size of the training dataloader may have changed.
     num_update_steps_per_epoch = math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
     if overrode_max_train_steps:
@@ -905,6 +934,7 @@ def main():
     if accelerator.is_main_process:
         tracker_config = dict(vars(args))
         tracker_config.pop("validation_dirs")
+        tracker_config = {k: v for k, v in tracker_config.items() if isinstance(v, (int, float, str, bool))}
         accelerator.init_trackers(args.tracker_project_name, tracker_config)
 
     # Train!
@@ -948,6 +978,7 @@ def main():
     else:
         initial_global_step = 0
 
+    best_score = float("inf")
     progress_bar = tqdm(
         range(0, args.max_train_steps),
         initial=initial_global_step,
@@ -960,15 +991,7 @@ def main():
         train_loss = 0.0
         for step, batch in enumerate(train_dataloader):
             with accelerator.accumulate(unet):
-                # Convert crown images to latent space
-                crown_latents = vae.encode(batch["gt_rgbds"].to(weight_dtype)).latent_dist.sample()
-                crown_latents = crown_latents * vae.config.scaling_factor
-
-                # Convert condition images to latent space
-                adjacent_margin_latents = vae.encode(batch["adjacent_margin_rgbds"].to(weight_dtype)).latent_dist.sample()
-                adjacent_margin_latents = adjacent_margin_latents * vae.config.scaling_factor
-                opposite_latents = vae.encode(batch["opposite_rgbds"].to(weight_dtype)).latent_dist.sample()
-                opposite_latents = opposite_latents * vae.config.scaling_factor
+                crown_latents, adjacent_margin_latents, opposite_latents = (latents(batch, n) for n in names)
 
                 # Sample noise that we'll add to the latents
                 noise = torch.randn_like(crown_latents)
@@ -1083,13 +1106,15 @@ def main():
                 break
 
         if accelerator.is_main_process:
-            if args.validation_dirs is not None and epoch % args.validation_epochs == 0:
+            if args.validation_jsonl is not None and ((epoch + 1) % args.validation_epochs == 0 or epoch == 0):
             # if True:
                 if args.use_ema:
                     # Store the UNet parameters temporarily and load the EMA parameters to perform inference.
                     ema_unet.store(unet.parameters())
                     ema_unet.copy_to(unet.parameters())
-                rgb_loss, depth_loss = log_validation(
+                torch.cuda.empty_cache()
+                vae.to(accelerator.device)
+                metrics = log_validation(
                     vae,
                     text_encoder,
                     tokenizer,
@@ -1098,18 +1123,32 @@ def main():
                     accelerator,
                     weight_dtype,
                     global_step,
+                    noise_scheduler,
                 )
+                if args.cache_latents:
+                    vae.to("cpu"); torch.cuda.empty_cache()
                 if args.use_ema:
                     # Switch back to the original UNet parameters.
                     ema_unet.restore(unet.parameters())
-                accelerator.print(
-                    f"Step {epoch}, val_rgb_loss: {rgb_loss}, val_depth_loss: {depth_loss}, val_loss: {rgb_loss + depth_loss}")
-                accelerator.log({"val_loss": rgb_loss + depth_loss}, step=global_step)
+                accelerator.print(f"epoch {epoch} step {global_step} " + " ".join(f"{k}={v:.4f}" for k, v in metrics.items()))
+                accelerator.log({f"val/{k}": v for k, v in metrics.items()}, step=global_step)
+                # Selection score: surface error, penalised when the outline is wrong.
+                score = metrics["surface_mm"] / max(metrics["iou"], 1e-3)
+                if score < best_score:
+                    best_score = score
+                    best_dir = os.path.join(args.output_dir, "best")
+                    if args.use_ema:
+                        ema_unet.save_pretrained(os.path.join(best_dir, "unet_ema"))
+                    else:
+                        accelerator.unwrap_model(unet).save_pretrained(os.path.join(best_dir, "unet"))
+                    with open(os.path.join(best_dir, "metrics.json"), "w") as f:
+                        json.dump(dict(metrics, step=global_step, epoch=epoch), f)
     # Create the pipeline using the trained modules and save it.
     accelerator.wait_for_everyone()
     if accelerator.is_main_process:
         unet = accelerator.unwrap_model(unet)
         if args.use_ema:
+            ema_unet.save_pretrained(os.path.join(args.output_dir, "last", "unet_ema"))
             ema_unet.copy_to(unet.parameters())
 
         pipeline = ConLDM3DPipeline.from_pretrained(
@@ -1117,8 +1156,11 @@ def main():
             text_encoder=text_encoder,
             vae=vae,
             unet=unet,
+            safety_checker=None,
             revision=args.revision,
         )
+        if args.zero_snr:
+            pipeline.scheduler = sampling_scheduler(noise_scheduler)
         pipeline.save_pretrained(args.output_dir)
 
         # Run a final round of inference.

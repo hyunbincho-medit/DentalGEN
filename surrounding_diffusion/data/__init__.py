@@ -42,6 +42,10 @@ def define_dataset(logger, opt):
 
     valid_len = 0
     data_len = len(phase_dataset)
+    if dataset_opt.get('val_args'):  # patient-level validation set instead of a random split of the training images
+        val_dataset = init_obj({'name': dataset_opt['name'], 'args': dataset_opt['val_args']}, logger, default_file_name='data.dataset', init_type='Dataset')
+        logger.info('Dataset for train have {} samples, val {}.'.format(data_len, len(val_dataset)))
+        return phase_dataset, val_dataset
     if 'debug' in opt['name']:
         debug_split = opt['debug'].get('debug_split', 1.0)
         if isinstance(debug_split, int):

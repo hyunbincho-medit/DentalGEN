@@ -210,12 +210,15 @@ class Img2imgWarpDepthDataset(data.Dataset):
 
 
 class WarpAugAdj128RGBDDataset(data.Dataset):
-    def __init__(self, data_root):
+    def __init__(self, data_root, data_len=-1, stride=1):
         self.data = []
         # metadata_path = "D:/datasets/render_images/train_image/metadata_occlusal_rgbd.jsonl"
         with open(data_root, 'rt') as f:
             for line in f:
                 self.data.append(json.loads(line))
+        self.data = self.data[::stride]
+        if data_len > 0:
+            self.data = self.data[:data_len]
 
     def __len__(self):
         return len(self.data)

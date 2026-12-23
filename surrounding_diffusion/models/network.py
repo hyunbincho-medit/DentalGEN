@@ -6,7 +6,7 @@ import numpy as np
 from tqdm import tqdm
 from core.base_network import BaseNetwork
 class Network(BaseNetwork):
-    def __init__(self, unet, beta_schedule, module_name='sr3', **kwargs):
+    def __init__(self, unet, beta_schedule, module_name='sr3', prediction='eps', **kwargs):
         super(Network, self).__init__(**kwargs)
         if module_name == 'sr3':
             from .sr3_modules.unet import UNet
@@ -15,6 +15,8 @@ class Network(BaseNetwork):
         
         self.denoise_fn = UNet(**unet)
         self.beta_schedule = beta_schedule
+        assert prediction in ('eps', 'v')
+        self.prediction = prediction  # 'v' keeps flat backgrounds from drifting in colour
 
     def set_loss(self, loss_fn):
         self.loss_fn = loss_fn
@@ -60,8 +62,12 @@ class Network(BaseNetwork):
 
     def p_mean_variance(self, y_t, t, clip_denoised: bool, y_cond=None, label=None):
         noise_level = extract(self.gammas, t, x_shape=(1, 1)).to(y_t.device)
-        y_0_hat = self.predict_start_from_noise(
-                y_t, t=t, noise=self.denoise_fn(torch.cat([y_cond, y_t], dim=1), noise_level, label=label))
+        out = self.denoise_fn(torch.cat([y_cond, y_t], dim=1), noise_level, label=label)
+        if self.prediction == 'v':
+            g = noise_level.view(-1, 1, 1, 1)
+            y_0_hat = g.sqrt() * y_t - (1 - g).sqrt() * out
+        else:
+            y_0_hat = self.predict_start_from_noise(y_t, t=t, noise=out)
 
         if clip_denoised:
             y_0_hat.clamp_(-1., 1.)
@@ -123,6 +129,9 @@ class Network(BaseNetwork):
             loss = self.loss_fn(mask*noise, mask*noise_hat)
         else:
             noise_hat = self.denoise_fn(torch.cat([y_cond, y_noisy], dim=1), sample_gammas, label)
+            if self.prediction == 'v':
+                g = sample_gammas.view(-1, 1, 1, 1)
+                noise = g.sqrt() * noise - (1 - g).sqrt() * y_0
             loss = self.loss_fn(noise, noise_hat)
         return loss
 

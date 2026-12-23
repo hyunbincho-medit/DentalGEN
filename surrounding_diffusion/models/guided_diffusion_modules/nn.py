@@ -4,7 +4,8 @@ Various utilities for neural networks.
 
 import math
 import numpy as np
-import torch 
+import torch
+import torch.utils.checkpoint
 import torch.nn as nn
 
 
@@ -61,8 +62,8 @@ def checkpoint(func, inputs, params, flag):
     :param flag: if False, disable gradient checkpointing.
     """
     if flag:
-        args = tuple(inputs) + tuple(params)
-        return CheckpointFunction.apply(func, len(inputs), *args)
+        # The custom CheckpointFunction loses the autocast state in backward; the PyTorch version keeps it.
+        return torch.utils.checkpoint.checkpoint(func, *inputs, use_reentrant=False)
     else:
         return func(*inputs)
 

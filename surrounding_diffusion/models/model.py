@@ -6,8 +6,10 @@ import copy
 class EMA():
     def __init__(self, beta=0.9999):
         super().__init__()
-        self.beta = beta
+        self.max_beta, self.step = beta, 0
     def update_model_average(self, ma_model, current_model):
+        self.step += 1
+        self.beta = min(self.max_beta, (1 + self.step) / (10 + self.step))  # warm-up: forget the random initial layers
         for current_params, ma_params in zip(current_model.parameters(), ma_model.parameters()):
             old_weight, up_weight = ma_params.data, current_params.data
             ma_params.data = self.update_average(old_weight, up_weight)
@@ -37,7 +39,14 @@ class Palette(BaseModel):
             self.netG_EMA = self.set_device(self.netG_EMA, distributed=self.opt['distributed'])
         self.load_networks()
 
-        self.optG = torch.optim.Adam(list(filter(lambda p: p.requires_grad, self.netG.parameters())), **optimizers[0])
+        # The resized input/output layers start partly from scratch and may use their own learning rate.
+        opt_args = dict(optimizers[0]); in_out_lr = opt_args.pop('in_out_lr', None)
+        named = [(k, p) for k, p in self.netG.named_parameters() if p.requires_grad]
+        resized = lambda k: k.endswith(('input_blocks.0.0.weight', 'input_blocks.0.0.bias', 'denoise_fn.out.2.weight', 'denoise_fn.out.2.bias'))
+        groups = [{'params': [p for k, p in named if not (in_out_lr and resized(k))]}]
+        if in_out_lr:
+            groups.append({'params': [p for k, p in named if resized(k)], 'lr': in_out_lr})
+        self.optG = torch.optim.Adam(groups, **opt_args)
         self.optimizers.append(self.optG)
         self.resume_training() 
 
@@ -47,6 +56,8 @@ class Palette(BaseModel):
         else:
             self.netG.set_loss(self.loss_fn)
             self.netG.set_new_noise_schedule(phase=self.phase)
+        if self.ema_scheduler is not None:   # validation samples with the EMA weights and the shorter test schedule
+            getattr(self.netG_EMA, 'module', self.netG_EMA).set_new_noise_schedule(phase='test')
 
         ''' can rewrite in inherited class for more informations logging '''
         self.train_metrics = LogTracker(*[m.__name__ for m in losses], phase='train')
@@ -121,7 +132,8 @@ class Palette(BaseModel):
         for train_data in tqdm.tqdm(self.phase_loader):
             self.set_input(train_data)
             self.optG.zero_grad()
-            loss = self.netG(self.gt_image, self.cond_image, mask=self.mask, label=self.label)
+            with torch.autocast('cuda', dtype=torch.bfloat16):  # batch 48 does not fit in 24 GB otherwise
+                loss = self.netG(self.gt_image, self.cond_image, mask=self.mask, label=self.label)
             loss.backward()
             self.optG.step()
 
@@ -143,23 +155,24 @@ class Palette(BaseModel):
         return self.train_metrics.result()
     
     def val_step(self):
-        self.netG.eval()
+        netG = self.netG_EMA if self.ema_scheduler is not None else self.netG  # the weights used for inference
+        netG.eval()
         self.val_metrics.reset()
         with torch.no_grad():
             for val_data in tqdm.tqdm(self.val_loader):
                 self.set_input(val_data)
                 if self.opt['distributed']:
                     if self.task in ['inpainting','uncropping']:
-                        self.output, self.visuals = self.netG.module.restoration(self.cond_image, y_t=self.cond_image, 
+                        self.output, self.visuals = netG.module.restoration(self.cond_image, y_t=self.cond_image, 
                             y_0=self.gt_image, mask=self.mask, sample_num=self.sample_num)
                     else:
-                        self.output, self.visuals = self.netG.module.restoration(self.cond_image, sample_num=self.sample_num, label=self.label)
+                        self.output, self.visuals = netG.module.restoration(self.cond_image, sample_num=self.sample_num, label=self.label)
                 else:
                     if self.task in ['inpainting','uncropping']:
-                        self.output, self.visuals = self.netG.restoration(self.cond_image, y_t=self.cond_image, 
+                        self.output, self.visuals = netG.restoration(self.cond_image, y_t=self.cond_image, 
                             y_0=self.gt_image, mask=self.mask, sample_num=self.sample_num)
                     else:
-                        self.output, self.visuals = self.netG.restoration(self.cond_image, sample_num=self.sample_num, label=self.label)
+                        self.output, self.visuals = netG.restoration(self.cond_image, sample_num=self.sample_num, label=self.label)
                     
                 self.iter += self.batch_size
                 self.writer.set_iter(self.epoch, self.iter, phase='val')
