@@ -1,0 +1,27 @@
+__pycache__
+
+
+# VS Code
+.vscode/
+# PyCharm / IntelliJ
+.idea/
+# Jupyter Notebook Checkpoints
+.ipynb_checkpoints
+# Mac 系统自动生成的文件
+.DS_Store
+
+*.pth
+*.pt
+*.ckpt
+*.h5
+*.pkl
+*.model
+*.onnx
+
+runs/
+logs/
+outputs/
+results/
+
+.env
+wandb/
