@@ -276,3 +276,52 @@ class WarpAugAdj128RGBDDataset(data.Dataset):
         ret['path'] = gt_depth_path[-4] + "-" + gt_depth_path[-3] + "-" + gt_depth_path[-2] + "-" + gt_depth_path[-1]
 
         return ret
+
+
+class WarpCorruptAdj128RGBDDataset(WarpAugAdj128RGBDDataset):
+    """Same data, but the partial crown is made inaccurate, as it is when the occlusal view comes from a model.
+
+    The target stays the true crown and all disturbances are zero-mean, so the model learns to rely less on the partial
+    crown, not to shift it. The margin is a given input at test time, so it is taken out before and merged back after.
+    """
+    MM = 1 / (1.8 * 28)     # depth units per mm
+
+    def __init__(self, data_root, render_root='../data/render', clean=0.2, smooth_mm=0.6, shift_px=2.0, noise_mm=0.15, holes=0.1, **kw):
+        super().__init__(data_root, **kw)
+        self.render_root, self.clean, self.amp = render_root, clean, (smooth_mm, shift_px, noise_mm, holes)
+
+    def margin_depth(self, item):
+        import glob
+        import OpenEXR, Imath
+        j = item['view']; j = (3 - (j - 1)) % 6 + 1 if item['mirrored'] else j     # 04_build_dataset.py
+        f = OpenEXR.InputFile(glob.glob(f"{self.render_root}/{item['key']}/margin_{j}_depth_*.exr")[0]); c = list(f.header()['channels'])
+        d = np.frombuffer(f.channel('R' if 'R' in c else c[0], Imath.PixelType(Imath.PixelType.FLOAT)), np.float32).reshape(128, 128).clip(0, 1)
+        return d[:, ::-1] if item['mirrored'] else d
+
+    def corrupt(self, rgb, dep, md, r):
+        s = r.uniform(0.1, 1); smooth, shift, noise, holes = self.amp; w = dep.shape[0]
+        mar = (md < 1) & (np.abs(dep - md) < 2e-4); fg = (dep < 1) & ~mar; k3 = np.ones((3, 3), np.uint8)
+        if fg.sum() < 50: return rgb, dep
+        def field():
+            f = cv2.resize(r.standard_normal((r.integers(3, 7),) * 2).astype(np.float32), (w, w), interpolation=cv2.INTER_CUBIC); f = f - f[fg].mean(); return f / (f[fg].std() + 1e-6)
+        # crown behind the margin line: filled from its neighbours
+        near = mar & (cv2.dilate(fg.astype(np.uint8), k3, iterations=2) > 0)
+        fill = cv2.erode(np.where(fg, dep, 1).astype(np.float32), k3, iterations=2); frgb = cv2.dilate(rgb * fg[..., None], k3, iterations=2)
+        d = np.where(fg, dep, np.where(near, fill, 1)).astype(np.float32); c = np.where(fg[..., None], rgb, np.where(near[..., None], frgb, 0)).astype(np.float32)
+        v, u = np.mgrid[:w, :w].astype(np.float32); a = s * shift / 2; mu, mv = u + a * field(), v + a * field()
+        d = cv2.remap(d, mu, mv, cv2.INTER_NEAREST, borderValue=1); c = cv2.remap(c, mu, mv, cv2.INTER_NEAREST); m = d < 1
+        d = d + (field() * s * smooth + r.standard_normal((w, w)) * s * noise) * self.MM
+        c = c * (1 + s * r.uniform(-.12, .12)) + r.standard_normal(c.shape) * s * .04
+        m &= r.random((w, w)) > s * holes * r.random()
+        d = np.where(m, d.clip(0, .999), 1); c = np.where(m[..., None], c, 0).clip(0, 1); f = (md < d) & (md < 1)
+        return np.where(f[..., None], np.where(mar[..., None], rgb, c), c).astype(np.float32), np.where(f, md, d).astype(np.float32)
+
+    def __getitem__(self, idx):
+        ret = super().__getitem__(idx); item = self.data[idx]
+        r = np.random.default_rng(int(torch.randint(2 ** 31, (1,))))
+        if item['source'] == 'crownfusion' or r.random() < self.clean: return ret     # no margin renders were kept for CrownFusion
+        rgb = np.asarray(Image.open(item['warp_rgb']), np.float32) / 255; dep = np.asarray(Image.open(item['warp_merge_depth']), np.float32) / 65535
+        rgb, dep = self.corrupt(rgb, dep, self.margin_depth(item), r)
+        ret['cond_image'][:3] = torch.from_numpy(cv2.GaussianBlur(rgb, (5, 5), 0, 0).transpose(2, 0, 1)) * 2 - 1
+        ret['cond_image'][3] = torch.from_numpy(dep) * 2 - 1
+        return ret

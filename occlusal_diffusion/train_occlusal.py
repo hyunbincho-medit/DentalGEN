@@ -254,6 +254,9 @@ def parse_args():
     parser.add_argument("--rotate_aug", type=float, default=0.0, help="Max rotation (deg) about the viewing axis; needs --cache_latents.")
     parser.add_argument("--aug_copies", type=int, default=8, help="Cached versions per image: one original, the rest rotated.")
     parser.add_argument("--zero_snr", action="store_true", help="Zero terminal SNR betas with v-prediction.")
+    parser.add_argument("--init_unet", type=str, default=None, help="Folder of a trained 12-channel UNet (e.g. runs/x/best/unet_ema) to start from.")
+    parser.add_argument("--detail_loss", type=float, default=0.0,
+                        help="Weight of a loss on the Laplacian of the predicted clean latent (v-prediction only): keeps fissures and cusps from being smoothed.")
     parser.add_argument("--conv_in_lr_mult", type=float, default=1.0,
                         help="LR multiplier of conv_in: its condition channels start at zero and learn too slowly otherwise.")
     parser.add_argument("--caption_dropout", type=float, default=0.1, help="Needed for guidance > 1 at inference.")
@@ -604,6 +607,9 @@ def main():
 
     # del temp model
     del original_unet
+    if args.init_unet:
+        unet.load_state_dict(UNet2DConditionModel.from_pretrained(args.init_unet).state_dict())
+        print(f"UNet initialised from {args.init_unet}")
     print("\nOriginal U-Net memory released. Finetuning can now begin with zero-initialized conditional weights.")
 
     # Freeze vae and text_encoder and set unet to trainable
@@ -900,23 +906,40 @@ def main():
 
     names = ("gt_rgbds", "adjacent_margin_rgbds", "opposite_rgbds")
     if args.cache_latents:
-        cache = {n: [] for n in names}
+        # On disk, not in RAM: 10.8 GB for the CrownFusion mix got the process killed on a 31 GB machine. Finished copies are reused after a restart.
+        copies = args.aug_copies if args.rotate_aug > 0 else 1
+        cache_dtype = np.float16 if weight_dtype == torch.float16 else np.float32
+        meta = json.dumps([str(args.train_data_dir), len(captions), copies, args.rotate_aug, str(args.pretrained_model_name_or_path), str(cache_dtype)])
+        cache_path = lambda n, c: os.path.join(args.output_dir, f"latents_{n}_{c}.npy")
+        os.makedirs(args.output_dir, exist_ok=True)
         with torch.no_grad():
-            for copy in range(args.aug_copies if args.rotate_aug > 0 else 1):
+            for copy in range(copies):
+                done = os.path.join(args.output_dir, f"latents_{copy}.done")
+                if os.path.exists(done) and open(done).read() == meta:
+                    continue
                 rotation["on"] = copy > 0
-                part = {n: [] for n in names}
+                part, i = {}, 0
                 for b in tqdm(cache_loader, desc=f"Caching latents {copy}", mininterval=20):
+                    k = len(b["input_ids"])
                     for n in names:
                         dist = vae.encode(b[n].to(accelerator.device, weight_dtype)).latent_dist
-                        part[n].append(torch.stack([dist.mean, dist.std], 1).cpu())
+                        z = torch.stack([dist.mean, dist.std], 1).cpu().numpy()
+                        if n not in part:
+                            part[n] = np.lib.format.open_memmap(cache_path(n, copy), mode="w+", dtype=cache_dtype, shape=(len(captions), *z.shape[1:]))
+                        part[n][i:i + k] = z
+                    i += k
+                assert i == len(captions), (i, len(captions))
                 for n in names:
-                    cache[n].append(torch.cat(part[n]))
-        cache = {n: torch.stack(v) for n, v in cache.items()}  # copy, sample, mean/std, C, H, W
+                    part[n].flush()
+                part = None
+                with open(done, "w") as f:
+                    f.write(meta)
+        cache = {n: [np.load(cache_path(n, c), mmap_mode="r") for c in range(copies)] for n in names}  # copy -> sample, mean/std, C, H, W
         vae.to("cpu"); torch.cuda.empty_cache()
 
     def latents(batch, name):
         if args.cache_latents:
-            m = cache[name][batch["copy"].cpu(), batch["index"].cpu()].to(accelerator.device, non_blocking=True)
+            m = torch.from_numpy(np.stack([cache[name][c][i] for c, i in zip(batch["copy"].tolist(), batch["index"].tolist())])).to(accelerator.device, non_blocking=True)
             z = m[:, 0] + m[:, 1] * torch.randn_like(m[:, 0])
         else:
             z = vae.encode(batch[name].to(weight_dtype)).latent_dist.sample()
@@ -1036,6 +1059,13 @@ def main():
 
                 if args.snr_gamma is None:
                     loss = F.mse_loss(model_pred.float(), target.float(), reduction="mean")
+                    if args.detail_loss > 0:
+                        assert noise_scheduler.config.prediction_type == "v_prediction"
+                        abar = noise_scheduler.alphas_cumprod.to(timesteps.device)[timesteps].float()[:, None, None, None]
+                        # x0_pred - x0 = -sqrt(1 - abar) * (v_pred - v). Weighted by abar: noisy steps cannot know the fine shape.
+                        err = -(1 - abar).sqrt() * (model_pred.float() - target.float())
+                        k = err.new_tensor([[0, 1, 0], [1, -4, 1], [0, 1, 0]])[None, None].repeat(err.shape[1], 1, 1, 1)
+                        loss = loss + args.detail_loss * (abar * F.conv2d(err, k, groups=err.shape[1]) ** 2).mean()
                 else:
                     # Compute loss-weights as per Section 3.4 of https://arxiv.org/abs/2303.09556.
                     # Since we predict the noise instead of x_0, the original formulation is slightly changed.

@@ -79,11 +79,12 @@ def one(job):
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(); ap.add_argument('--render', default='data/render'); ap.add_argument('--scenes', default='data/scene')
-    ap.add_argument('--out', default='/workspace/data/train'); ap.add_argument('--workers', type=int, default=12); a = ap.parse_args()
-    split = json.load(open('data/split.json')); jobs = []
+    ap.add_argument('--out', default='/workspace/data/train'); ap.add_argument('--workers', type=int, default=12)
+    ap.add_argument('--split', default='data/split.json', help='json {key: split}, or the word train to use every case for training'); a = ap.parse_args()
+    split = None if a.split == 'train' else json.load(open(a.split)); jobs = []
     for d in sorted(glob.glob(a.render + '/*/cam.json')):
         key = os.path.basename(os.path.dirname(d)); m = json.load(open(f'{a.scenes}/{key}/meta.json'))
-        if key in split: jobs.append((os.path.dirname(d), key, m, split[key], a.out))
+        if split is None or key in split: jobs.append((os.path.dirname(d), key, m, split[key] if split else 'train', a.out))
     out = collections.defaultdict(list)
     with ProcessPoolExecutor(a.workers) as ex:
         for s, o, u in ex.map(one, jobs, chunksize=2): out['occlusal', s] += o; out['surround', s] += u

@@ -117,7 +117,10 @@ def finish(job):
     import trimesh
     key, views, E, out, sc = job; gt = trimesh.load(f'{sc}/{key}/crown.ply', process=False); gt.apply_scale(SIZE); loop = np.asarray(trimesh.load(f'{sc}/{key}/margin.ply', process=False).vertices).reshape(-1, 8, 3).mean(1) * SIZE; m = reconstruct(views, E, loop)
     if m is None: return key, None
-    m.export(f'{out}/{key}.ply'); return key, score(m, gt)
+    # collapsed: the mesh does not reach the given margin. Uses inputs only, no ground truth. Such cases stay in the means.
+    from scipy.spatial import cKDTree
+    off = float((cKDTree(trimesh.sample.sample_surface(m, 20000, seed=0)[0]).query(loop)[0] > .5).mean())
+    m.export(f'{out}/{key}.ply'); return key, dict(score(m, gt), margin_off=round(off, 3), collapsed=off > .2)
 
 
 def main():
@@ -146,7 +149,7 @@ def main():
     meta = {x['key']: x for x in it}; ok = {k: v for k, v in S_.items() if v}; json.dump(dict(args=vars(a), cases={k: dict(v or {}, fdi=meta[k]['fdi'], source=meta[k]['source'], failed=v is None) for k, v in S_.items()}), open(f'{a.out}/metrics.json', 'w'), indent=0)
     def show(name, ks):
         if ks: print(f'{name:16s} n={len(ks):3d} ' + ' '.join(f'{m}={np.mean([ok[k][m] for k in ks]):.3f}(med {np.median([ok[k][m] for k in ks]):.3f})' for m in ('chamfer', 'hd95', 'hausdorff', 'occlusal_gt2pred')))
-    print('failed', [k for k, v in S_.items() if not v]); show(a.mode, list(ok)); [show(s, [k for k in ok if meta[k]['source'] == s]) for s in sorted({m['source'] for m in meta.values()})]
+    print('failed', [k for k, v in S_.items() if not v], 'collapsed (kept in the means)', [k for k in ok if ok[k]['collapsed']]); show(a.mode, list(ok)); [show(s, [k for k in ok if meta[k]['source'] == s]) for s in sorted({m['source'] for m in meta.values()})]
     [show(n, [k for k in ok if meta[k]['fdi'] % 10 in r]) for n, r in (('premolar', (4, 5)), ('molar', (6, 7, 8)))]; print('total', round(time.time() - t0), 's')
 
 
